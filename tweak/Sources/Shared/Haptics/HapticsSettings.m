@@ -7,6 +7,7 @@
 // what iOS's own is doing under it, or, while Music Haptics is off in Settings > Accessibility, a row saying so.
 // The rows under a switch stay where they are, grayed, while it is off. Each strength's slider plays a tap at the
 // new strength with each step, and the preview ripples with it.
+#import <objc/message.h>
 #import "Core/SGCore.h"
 #import "Settings/SGModPage.h"
 #import "Settings/SGPageStyle.h"
@@ -40,7 +41,9 @@ NSString *SGMusicHapticsStatus(void) {
 }
 
 void SGSetMusicHapticsStatus(NSString *status) {
+    if (status == sg_status || [status isEqualToString:sg_status]) return;
     sg_status = [status copy];
+    [NSNotificationCenter.defaultCenter postNotificationName:SGSystemMusicHapticsChangedNotification object:nil];
 }
 
 BOOL SGSystemMusicHapticsOn(void) {
@@ -62,7 +65,44 @@ BOOL SGMusicHapticsOn(void) {
     return SGFlag(SGKeyMusicHaptics, NO);
 }
 
+// LiveContainer swaps NSBundle.mainBundle for Spotify's bundle and keeps its own in +[NSBundle lcMainBundle].
+// iOS checks the installed host app's Info.plist, not the guest's, before playing system Music Haptics.
+NSBundle *SGHostBundle(void) {
+    static NSBundle *host;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL sel = NSSelectorFromString(@"lcMainBundle");
+        for (Class cls in @[NSBundle.class, NSUserDefaults.class]) {
+            if (![cls respondsToSelector:sel]) continue;
+            id bundle = ((id (*)(id, SEL))objc_msgSend)(cls, sel);
+            if ([bundle isKindOfClass:NSBundle.class]) {
+                host = bundle;
+                return;
+            }
+        }
+        if (getenv("LC_HOME_PATH") != NULL) {
+            NSString *execPath = NSProcessInfo.processInfo.arguments.firstObject;
+            if (execPath.length) {
+                NSString *bundlePath = execPath.stringByDeletingLastPathComponent;
+                if ([bundlePath.pathExtension isEqualToString:@"app"]) {
+                    host = [NSBundle bundleWithPath:bundlePath];
+                }
+            }
+        }
+    });
+    return host;
+}
+
+BOOL SGIsLiveContainer(void) {
+    return SGHostBundle() != nil || getenv("LC_HOME_PATH") != NULL;
+}
+
 BOOL SGMusicHapticsListedByInstall(void) {
+    if (SGIsLiveContainer()) {
+        NSBundle *host = SGHostBundle();
+        id val = [host objectForInfoDictionaryKey:@"MusicHapticsSupported"];
+        return [val boolValue];
+    }
     return [[NSBundle.mainBundle objectForInfoDictionaryKey:@"MusicHapticsSupported"] boolValue];
 }
 
@@ -124,21 +164,20 @@ static SGModRow *strengthRow(NSString *key, void (^changed)(void)) {
 
 // The cards, `preview` told when something it reads out changes and shown the slider's taps, `explain` run by a
 // tap on the row that says iOS's Music Haptics is off.
-static NSArray<SGModSection *> *sections(SGVibrationsPreview *preview, void (^explain)(void)) {
+static NSArray<SGModSection *> *sections(SGVibrationsPreview *(^preview)(void), void (^explain)(void)) {
     SGMigrateMusicHaptics();
-    __weak SGVibrationsPreview *weakPreview = preview;
     SGModRow *controls = SGSwitchRow(@"Controls", nil, SGKeyControlHaptics);
-    controls.changed = ^(BOOL on) { [weakPreview reload]; };
+    controls.changed = ^(BOOL on) { [preview() reload]; };
     SGModRow *controlStrength = strengthRow(SGKeyControlStrength, ^{
         // Felt as it is set, and seen: a tap at the new strength with each step, and its ripple.
         SGPlayFeedback(SGFeedbackAdd);
-        [weakPreview rippleAt:SGHapticsStrength(SGKeyControlStrength)];
+        [preview() rippleAt:SGHapticsStrength(SGKeyControlStrength)];
     });
     controlStrength.waitsOn = SGKeyControlHaptics;
 
     void (^switched)(BOOL) = ^(BOOL on) {
         [NSNotificationCenter.defaultCenter postNotificationName:SGMusicHapticsSwitchesChangedNotification object:nil];
-        [weakPreview reload];
+        [preview() reload];
     };
     SGModRow *music = SGOptionRow(@"Music Haptics", nil, SGKeyMusicHaptics);
     music.info = kMusicInfo;
@@ -147,7 +186,7 @@ static NSArray<SGModSection *> *sections(SGVibrationsPreview *preview, void (^ex
         // As Controls' Strength: a kick at the new strength with each step, and its ripple.
         SGMusicHapticsSettingsChanged();
         SGMusicHapticsPreview();
-        [weakPreview rippleAt:SGHapticsStrength(SGKeyMusicStrength) / 2];
+        [preview() rippleAt:SGHapticsStrength(SGKeyMusicStrength) / 2];
     });
     musicStrength.waitsOn = SGKeyMusicHaptics;
     SGModRow *follows = SGChoiceRow(@"Follows", nil, SGKeyMusicFollows, followsNames(), SGMusicFollowsEverything);
@@ -183,11 +222,14 @@ static NSArray<SGModSection *> *sections(SGVibrationsPreview *preview, void (^ex
     SGModRow *status = SGStatRow(@"Status", ^NSString *{ return SGMusicHapticsStatus(); });
     status.visible = ^BOOL { return SGMusicHapticsInBackground() && SGSystemMusicHapticsOn(); };
     // Under In the Background while the install lacks the key iOS lists apps for Music Haptics by.
-    SGModRow *unlisted = SGWarningRow(@"In the Background is missing from this install", @"Tap for why", ^{
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"In the Background is missing"
-            message:@"iOS plays Music Haptics only for apps that say they support it, and only Vitrine's IPA build writes that into Spotify. This Spotify was put together another way, such as with Vitrine's .deb injected by hand, so the vibrations stop when Spotify leaves the screen. Music Haptics above still works while Spotify is open. Build the IPA with Vitrine to get both."
+    SGModRow *unlisted = SGWarningRow(@"Background Haptics Unavailable", @"Tap for why", ^{
+        NSString *message = SGIsLiveContainer()
+            ? @"Under LiveContainer, iOS checks LiveContainer itself for Music Haptics, not Spotify inside it. Because this LiveContainer lacks that support, vibrations stop when Spotify leaves the screen.\n\nMusic Haptics above still work while Spotify is open. Install a build of LiveContainer with Music Haptics to get both."
+            : @"iOS plays Music Haptics only for apps that say they support it, which only Vitrine's IPA build adds to Spotify. If Spotify was installed another way—such as injecting the tweak alone—vibrations stop when Spotify leaves the screen.\n\nMusic Haptics above still work while Spotify is open. Build the IPA with Vitrine to get both.";
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Background Haptics Unavailable"
+            message:message
             preferredStyle:UIAlertControllerStyleAlert];
-        alert.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        SGPresentDark(alert);
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
         [SGTopController() presentViewController:alert animated:YES completion:nil];
     });
@@ -211,8 +253,9 @@ static NSArray<SGModSection *> *sections(SGVibrationsPreview *preview, void (^ex
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    self.preview = [SGVibrationsPreview new];
     self.tableView.tableHeaderView = self.preview;
-    // Music Haptics turned on or off in Accessibility while the page is open, or before coming back to it.
+    // Music Haptics turned on or off in Accessibility, or its status updated, while the page is open.
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(systemMusicHapticsChanged:) name:SGSystemMusicHapticsChangedNotification object:nil];
     // SpringBoard answering after the page opened shows Everywhere.
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(systemMusicHapticsChanged:) name:SGHapticRelayAvailableNotification object:nil];
@@ -220,6 +263,7 @@ static NSArray<SGModSection *> *sections(SGVibrationsPreview *preview, void (^ex
 
 - (void)systemMusicHapticsChanged:(NSNotification *)note {
     [self refreshVisibility];
+    [self.tableView reloadData];
 }
 
 // The header keeps the height it is given, so it is sized here and handed back to the table only when that
@@ -256,6 +300,7 @@ static NSArray<SGModSection *> *sections(SGVibrationsPreview *preview, void (^ex
     // message gives the path from there.
     NSString *message = @"In the Background needs iOS's Music Haptics. Settings opens on Spotify's page: go back to Settings, then Accessibility > Music Haptics, and turn it on.";
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Turn On Music Haptics" message:message preferredStyle:UIAlertControllerStyleAlert];
+    SGPresentDark(alert);
     [alert addAction:[UIAlertAction actionWithTitle:@"Not Now" style:UIAlertActionStyleCancel handler:nil]];
     UIAlertAction *open = [UIAlertAction actionWithTitle:@"Open Settings" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [UIApplication.sharedApplication openURL:[NSURL URLWithString:UIApplicationOpenSettingsURLString] options:@{} completionHandler:nil];
@@ -268,12 +313,9 @@ static NSArray<SGModSection *> *sections(SGVibrationsPreview *preview, void (^ex
 @end
 
 UIViewController *SGVibrationsSettingsPage(void) {
-    SGVibrationsPreview *preview = [SGVibrationsPreview new];
     __block __weak SGVibrationsPage *weakPage;
-    NSArray<SGModSection *> *cards = sections(preview, ^{ [weakPage explainBackground]; });
+    NSArray<SGModSection *> *cards = sections(^SGVibrationsPreview *{ return weakPage.preview; }, ^{ [weakPage explainBackground]; });
     SGVibrationsPage *page = [[SGVibrationsPage alloc] initWithTitle:@"Vibrations" intro:nil sections:cards footer:nil];
-    page.preview = preview;
     weakPage = page;
     return page;
 }
-
